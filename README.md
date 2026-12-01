@@ -46,13 +46,27 @@ Because defects are rare, results report **balanced accuracy** and **AUROC** alo
 
 ## Benchmark Results
 
-> **Results are being regenerated.** An earlier version of this repository reported numbers from a flawed setup: the LoRA adapters were never trained, and the classifier was fitted on part of the unshuffled test set. Those numbers have been withdrawn. The table below will be filled from `runs/leaderboard.md` after rerunning with the protocol above.
+MVTec AD **grid** category, seed 42, single run. Held-out test split: 136 images (114 normal / 22 defective); train 167, validation 39. Latency measured on an NVIDIA T4 (fp32).
 
-| Model | Adaptation | Accuracy | Balanced Acc. | F1 (macro) | AUROC | Latency@1 (ms/img) | Latency@16 (ms/img) | Trainable / Total Params |
-|---|---|---|---|---|---|---|---|---|
-| ResNet-50 | frozen + linear probe | — | — | — | — | — | — | — |
-| DINOv2 ViT-S/14 | frozen + linear probe | — | — | — | — | — | — | — |
-| DINOv2 ViT-S/14 | LoRA r=8, α=16 (fine-tuned) | — | — | — | — | — | — | — |
+| Model | Adaptation | Accuracy | Balanced Acc. | F1 (macro) | AUROC | Latency@16 (ms/img) | Trainable / Total Params |
+|---|---|---|---|---|---|---|---|
+| ResNet-50 | frozen + linear probe | 0.794 | 0.767 | 0.701 | 0.835 | 2.68 | 4,098 / 23.5M |
+| DINOv2 ViT-S/14 | frozen + linear probe | 0.993 | 0.977 | 0.986 | 0.997 | 4.37 | 770 / 22.1M |
+| DINOv2 ViT-S/14 | LoRA r=8, α=16 (fine-tuned) | 0.993 | 0.996 | 0.987 | 1.000 | 4.54 | 148,226 / 22.2M (0.67%) |
+
+Few-shot linear probes (N labelled images per class, frozen features), test AUROC:
+
+| Model | N = 5 | N = 20 |
+|---|---|---|
+| ResNet-50 | 0.399 | 0.798 |
+| DINOv2 ViT-S/14 | 0.873 | 0.999 |
+
+### Findings
+
+- **Self-supervised ViT features transfer far better than ImageNet CNN features.** A linear probe on frozen DINOv2 reaches 0.997 AUROC versus 0.835 for ResNet-50, and DINOv2 with only 20 labelled images per class (0.999) beats ResNet-50 trained on the full split.
+- **LoRA fine-tuning works but has little headroom on this category.** Training 0.67% of the parameters reached 1.000 AUROC and 0.996 balanced accuracy, but frozen and LoRA models each misclassify a single test image, so the difference is not meaningful on grid. Harder categories are needed to measure LoRA's benefit.
+- **Cost of adaptation:** unmerged LoRA adapters add about 4% inference latency at batch size 16; ResNet-50 remains about 1.6× faster per image.
+- Single split and seed; with 22 defective test images, one image changes balanced accuracy by about 2 points. Batch-size-1 latencies were too noisy on Colab to report.
 
 ---
 
