@@ -27,7 +27,7 @@ data:
     num_anomalous: 80
     texture_types: ["grid_lines", "brushed_metal", "carpet_weave"]
     anomaly_types: ["scratch", "cut", "dent_blob"]
-  num_workers: 4
+  num_workers: 2
   pin_memory: true
 
 models:

@@ -337,17 +337,26 @@ class FinetuneResult:
 
 @torch.no_grad()
 def _predict(
-    backbone: nn.Module, head: nn.Module, loader: DataLoader, device: torch.device
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    backbone: nn.Module,
+    head: nn.Module,
+    loader: DataLoader,
+    device: torch.device,
+    criterion: Optional[nn.Module] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Returns (labels, predictions, anomaly scores, mean loss or nan)."""
     backbone.eval()
     head.eval()
-    ys, probs = [], []
+    ys, probs, losses, seen = [], [], 0.0, 0
     for images, labels in loader:
-        feats = FeatureExtractionEngine._pool(backbone(images.to(device)))
-        probs.append(torch.softmax(head(feats), dim=-1).cpu())
+        logits = head(FeatureExtractionEngine._pool(backbone(images.to(device))))
+        if criterion is not None:
+            losses += criterion(logits, labels.to(device)).item() * labels.size(0)
+            seen += labels.size(0)
+        probs.append(torch.softmax(logits, dim=-1).cpu())
         ys.append(labels)
     p = torch.cat(probs)
-    return torch.cat(ys).numpy(), p.argmax(dim=-1).numpy(), p[:, 1].numpy()
+    mean_loss = losses / seen if seen else float("nan")
+    return torch.cat(ys).numpy(), p.argmax(dim=-1).numpy(), p[:, 1].numpy(), mean_loss
 
 
 def finetune_lora(
@@ -368,7 +377,8 @@ def finetune_lora(
     """
     Trains only the LoRA adapter weights (parameters named `lora_*`) together
     with a fresh linear head. All other backbone weights stay frozen. The
-    checkpoint with the best validation AUROC is restored before the single
+    checkpoint with the best validation AUROC (ties broken by lower validation
+    loss) is restored before the single
     evaluation on the test split.
     """
     torch.manual_seed(seed)
@@ -396,7 +406,10 @@ def finetune_lora(
             "head": {k: v.detach().cpu().clone() for k, v in head.state_dict().items()},
         }
 
-    best_score, best_epoch, best_state, stale = -math.inf, 0, snapshot(), 0
+    # Checkpoint selection: highest validation AUROC, ties broken by lower
+    # validation loss. AUROC alone saturates (often 1.0 after one epoch on easy
+    # categories), which would keep an under-trained, badly calibrated head.
+    best_key, best_epoch, best_state, stale = (-math.inf, -math.inf), 0, snapshot(), 0
     for epoch in range(1, epochs + 1):
         backbone.train()
         head.train()
@@ -411,17 +424,18 @@ def finetune_lora(
             running += loss.item() * labels.size(0)
             seen += labels.size(0)
 
-        y, pred, score = _predict(backbone, head, val_loader, device)
+        y, pred, score, val_loss = _predict(backbone, head, val_loader, device, criterion)
         val = MetricsWrapper.compute(y, pred, score)
         val_score = val.auroc if val.auroc is not None else val.balanced_accuracy
         logger.info(
-            "LoRA epoch %d/%d: train_loss=%.4f val_auroc=%s val_bal_acc=%.4f",
-            epoch, epochs, running / max(seen, 1),
+            "LoRA epoch %d/%d: train_loss=%.4f val_loss=%.4f val_auroc=%s val_bal_acc=%.4f",
+            epoch, epochs, running / max(seen, 1), val_loss,
             f"{val.auroc:.4f}" if val.auroc is not None else "N/A", val.balanced_accuracy,
         )
 
-        if val_score > best_score + 1e-6:
-            best_score, best_epoch, best_state, stale = val_score, epoch, snapshot(), 0
+        key = (round(val_score, 4), -val_loss)
+        if key > best_key:
+            best_key, best_epoch, best_state, stale = key, epoch, snapshot(), 0
         else:
             stale += 1
             if stale >= patience:
@@ -430,10 +444,10 @@ def finetune_lora(
 
     backbone.load_state_dict(best_state["lora"], strict=False)
     head.load_state_dict(best_state["head"])
-    y, pred, score = _predict(backbone, head, test_loader, device)
+    y, pred, score, _ = _predict(backbone, head, test_loader, device)
     return FinetuneResult(
         metrics=MetricsWrapper.compute(y, pred, score),
         best_epoch=best_epoch,
-        best_val_score=best_score,
+        best_val_score=best_key[0],
         trainable_params=trainable_params,
     )
