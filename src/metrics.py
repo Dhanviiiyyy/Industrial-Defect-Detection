@@ -23,7 +23,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
-from sklearn.metrics import accuracy_score, f1_score, roc_auc_score
+from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score, roc_auc_score
 
 logger = logging.getLogger("defect_bench.metrics")
 
@@ -159,6 +159,7 @@ def count_parameters(model: nn.Module) -> Tuple[int, int]:
 @dataclass
 class ClassificationMetrics:
     accuracy: float
+    balanced_accuracy: float
     f1_micro: float
     f1_macro: float
     auroc: Optional[float] = None
@@ -175,6 +176,7 @@ class MetricsWrapper:
         y_pred = np.asarray(y_pred).ravel()
 
         acc = float(accuracy_score(y_true, y_pred))
+        bal_acc = float(balanced_accuracy_score(y_true, y_pred))
         f1_micro = float(f1_score(y_true, y_pred, average="micro", zero_division=0))
         f1_macro = float(f1_score(y_true, y_pred, average="macro", zero_division=0))
 
@@ -188,4 +190,6 @@ class MetricsWrapper:
         elif y_score is not None:
             logger.warning("AUROC skipped: y_true contains a single class in this batch.")
 
-        return ClassificationMetrics(accuracy=acc, f1_micro=f1_micro, f1_macro=f1_macro, auroc=auroc)
+        return ClassificationMetrics(
+            accuracy=acc, balanced_accuracy=bal_acc, f1_micro=f1_micro, f1_macro=f1_macro, auroc=auroc
+        )

@@ -15,11 +15,16 @@ data:
   root_dir: "./data/mvtec-ad"          # if missing -> SyntheticIndustrialDataset kicks in
   category: "grid"                      # default MVTec-style category
   image_size: 224
+  batch_size: 16
+  # MVTec AD's train/ folder is normal-only, so all images of the category are
+  # pooled and split per defect type. Test images are used only for final metrics.
+  split:
+    test_fraction: 0.4      # of the whole pool
+    val_fraction: 0.2       # of the remainder; used for early stopping
   synthetic:
     enabled_fallback: true
-    num_train_normal: 200
-    num_test_normal: 60
-    num_test_anomalous: 60
+    num_normal: 200
+    num_anomalous: 80
     texture_types: ["grid_lines", "brushed_metal", "carpet_weave"]
     anomaly_types: ["scratch", "cut", "dent_blob"]
   num_workers: 4
@@ -57,15 +62,15 @@ adaptation:
   lora_rank: 8
   lora_alpha: 16
   lora_dropout: 0.05
-  target_modules: ["query", "value"]
+  target_modules: ["query", "value"]   # Q/V of each attention block (fused qkv in DINOv2)
   freeze_backbone: true
 
 training:
   optimizer: "adamw"
-  learning_rate: 1.0e-3
-  backbone_learning_rate: 1.0e-4
+  learning_rate: 1.0e-3          # linear heads
+  lora_learning_rate: 5.0e-4     # LoRA adapter weights
   weight_decay: 1.0e-4
-  epochs: 30
+  epochs: 30                     # max LoRA fine-tuning epochs
   linear_probe_epochs: 50
   early_stopping_patience: 5
   few_shot_shots: [5, 20]

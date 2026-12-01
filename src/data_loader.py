@@ -10,8 +10,9 @@ Contains:
       configured real dataset path does not exist on disk. This guarantees
       the benchmark suite is immediately executable without any external
       data download.
-    - build_dataloaders: factory that inspects the config and transparently
-      returns real or synthetic loaders behind an identical interface.
+    - build_dataloaders: factory that inspects the config, pools all images of
+      the category, and returns seeded stratified train / val / test loaders
+      (real or synthetic) behind an identical interface.
 ================================================================================
 """
 
@@ -25,8 +26,10 @@ from typing import Callable, List, Optional, Tuple
 import cv2
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import ConcatDataset, DataLoader, Dataset, Subset
 from torchvision import transforms as T
+
+from .splits import stratified_split
 
 logger = logging.getLogger("defect_bench.data_loader")
 
@@ -54,6 +57,7 @@ class Sample:
     path: str
     label: int          # 0 = normal, 1 = anomalous
     mask_path: Optional[str] = None
+    defect_type: str = "good"
 
 
 class MVTecStyleDataset(Dataset):
@@ -125,11 +129,17 @@ class MVTecStyleDataset(Dataset):
                             fname.rsplit(".", 1)[0] + "_mask.png",
                         )
                         mask_path = candidate if os.path.isfile(candidate) else None
-                    samples.append(Sample(path=img_path, label=label, mask_path=mask_path))
+                    samples.append(
+                        Sample(path=img_path, label=label, mask_path=mask_path, defect_type=defect_type)
+                    )
         return samples
 
     def __len__(self) -> int:
         return len(self.samples)
+
+    @property
+    def strata(self) -> List[str]:
+        return [s.defect_type for s in self.samples]
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, int]:
         sample = self.samples[idx]
@@ -187,6 +197,10 @@ class SyntheticIndustrialDataset(Dataset):
 
     def __len__(self) -> int:
         return len(self.records)
+
+    @property
+    def strata(self) -> List[str]:
+        return ["good" if label == 0 else "anomalous" for label, _ in self.records]
 
     # ---------------------------------------------------------------- textures
     def _gen_texture(self, local_rng: np.random.Generator) -> np.ndarray:
@@ -284,17 +298,33 @@ class SyntheticIndustrialDataset(Dataset):
   
 # Loader factory
   
-def build_dataloaders(cfg: dict) -> Tuple[DataLoader, DataLoader, bool]:
+@dataclass
+class DataSplits:
+    train_loader: DataLoader
+    val_loader: DataLoader
+    test_loader: DataLoader
+    train_labels: np.ndarray
+    used_synthetic: bool
+
+
+def build_dataloaders(cfg: dict) -> DataSplits:
     """
-    Builds (train_loader, test_loader, used_synthetic_flag).
+    Builds seeded, stratified train / val / test loaders.
+
+    MVTec AD's own train split contains only normal images, so all images of
+    the category (train/good plus every test/<type>) are pooled and split by
+    defect type. Validation is used for early stopping; the test split is
+    only ever used for the final reported metrics.
 
     Falls back automatically to SyntheticIndustrialDataset when
     cfg['data']['root_dir'] / category does not exist on disk.
     """
     data_cfg = cfg["data"]
+    split_cfg = data_cfg.get("split", {})
     root_dir = data_cfg["root_dir"]
     category = data_cfg["category"]
     image_size = data_cfg["image_size"]
+    seed = cfg["experiment"]["seed"]
 
     real_path = os.path.join(root_dir, category)
     use_synthetic = not os.path.isdir(real_path)
@@ -305,40 +335,54 @@ def build_dataloaders(cfg: dict) -> Tuple[DataLoader, DataLoader, bool]:
             real_path,
         )
         syn_cfg = data_cfg["synthetic"]
-        train_ds: Dataset = SyntheticIndustrialDataset(
-            num_normal=syn_cfg["num_train_normal"],
-            num_anomalous=0,
+        pool = SyntheticIndustrialDataset(
+            num_normal=syn_cfg["num_normal"],
+            num_anomalous=syn_cfg["num_anomalous"],
             image_size=image_size,
             texture_types=syn_cfg["texture_types"],
             anomaly_types=syn_cfg["anomaly_types"],
-            seed=cfg["experiment"]["seed"],
+            seed=seed,
         )
-        test_ds: Dataset = SyntheticIndustrialDataset(
-            num_normal=syn_cfg["num_test_normal"],
-            num_anomalous=syn_cfg["num_test_anomalous"],
-            image_size=image_size,
-            texture_types=syn_cfg["texture_types"],
-            anomaly_types=syn_cfg["anomaly_types"],
-            seed=cfg["experiment"]["seed"] + 1,
-        )
+        strata = pool.strata
+        labels = np.array([label for label, _ in pool.records])
+        pool_ds: Dataset = pool
     else:
-        train_ds = MVTecStyleDataset(root_dir, category, split="train", image_size=image_size)
-        test_ds = MVTecStyleDataset(root_dir, category, split="test", image_size=image_size)
+        parts = [
+            MVTecStyleDataset(root_dir, category, split=s, image_size=image_size)
+            for s in ("train", "test")
+        ]
+        strata = parts[0].strata + parts[1].strata
+        labels = np.array([s.label for p in parts for s in p.samples])
+        pool_ds = ConcatDataset(parts)
 
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=data_cfg.get("_batch_size", 16),
-        shuffle=True,
-        num_workers=data_cfg["num_workers"],
-        pin_memory=data_cfg["pin_memory"],
-        drop_last=False,
+    idx = stratified_split(
+        strata,
+        test_fraction=split_cfg.get("test_fraction", 0.4),
+        val_fraction=split_cfg.get("val_fraction", 0.2),
+        seed=split_cfg.get("seed", seed),
     )
-    test_loader = DataLoader(
-        test_ds,
-        batch_size=data_cfg.get("_batch_size", 16),
-        shuffle=False,
-        num_workers=data_cfg["num_workers"],
-        pin_memory=data_cfg["pin_memory"],
-        drop_last=False,
+    for name, part in (("train", idx.train), ("val", idx.val), ("test", idx.test)):
+        logger.info(
+            "Split[%s]: %d images (%d normal / %d anomalous)",
+            name, len(part), int((labels[part] == 0).sum()), int((labels[part] == 1).sum()),
+        )
+
+    batch_size = data_cfg.get("batch_size", 16)
+
+    def make_loader(indices: np.ndarray, shuffle: bool) -> DataLoader:
+        return DataLoader(
+            Subset(pool_ds, indices.tolist()),
+            batch_size=batch_size,
+            shuffle=shuffle,
+            num_workers=data_cfg["num_workers"],
+            pin_memory=data_cfg["pin_memory"],
+            drop_last=False,
+        )
+
+    return DataSplits(
+        train_loader=make_loader(idx.train, shuffle=True),
+        val_loader=make_loader(idx.val, shuffle=False),
+        test_loader=make_loader(idx.test, shuffle=False),
+        train_labels=labels[idx.train],
+        used_synthetic=use_synthetic,
     )
-    return train_loader, test_loader, use_synthetic

@@ -14,6 +14,8 @@ Contains:
     - run_layer_selection_ablation: compares downstream accuracy/F1/AUROC
       using (a) the final-layer CLS token only vs (b) concatenated
       representations from the final two transformer encoder layers.
+    - finetune_lora: end-to-end training of the LoRA adapters and a linear
+      head with class-balanced loss and early stopping on validation AUROC.
 ================================================================================
 """
 
@@ -21,7 +23,8 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+import math
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -138,6 +141,13 @@ class DualLayerFeatureExtractionEngine:
  
 # Linear probe train / eval
  
+def balanced_class_weights(labels: Sequence[int], num_classes: int = 2) -> torch.Tensor:
+    """Inverse-frequency class weights (sklearn 'balanced'), for imbalanced defect data."""
+    counts = np.bincount(np.asarray(labels, dtype=int), minlength=num_classes).astype(float)
+    counts[counts == 0] = 1.0
+    return torch.tensor(counts.sum() / (num_classes * counts), dtype=torch.float32)
+
+
 def train_linear_probe(
     features: torch.Tensor,
     labels: torch.Tensor,
@@ -150,7 +160,8 @@ def train_linear_probe(
     device = device or torch.device("cpu")
     head = LinearProbeHead(in_features=features.shape[1], num_classes=num_classes).to(device)
     optimizer = torch.optim.AdamW(head.parameters(), lr=lr, weight_decay=weight_decay)
-    criterion = nn.CrossEntropyLoss()
+    class_weights = balanced_class_weights(labels.cpu().numpy(), num_classes).to(device)
+    criterion = nn.CrossEntropyLoss(weight=class_weights)
 
     features = features.to(device)
     labels = labels.to(device)
@@ -290,30 +301,139 @@ def run_baseline(
     device: torch.device,
     epochs: int = 50,
     lr: float = 1e-3,
-) -> ClassificationMetrics:
+) -> Tuple[ClassificationMetrics, CachedFeatures, CachedFeatures]:
+    """
+    Linear probe on frozen backbone features. Trains on the train split only
+    and reports metrics on the held-out test split. Returns the metrics and
+    the cached features so ablations can reuse them.
+    """
     extractor = FeatureExtractionEngine(backbone, device, model_type)
     train_feats = extractor.extract(train_loader)
     test_feats = extractor.extract(test_loader)
 
-    # Guard: if training split is single-class (typical MVTec 'good'-only train),
-    # synthesize a minimal balanced probe set by borrowing a few test anomalies
-    # is avoided here—baseline probe instead uses test-time k-fold style split
-    # when train labels are single-class, falling back to test_feats itself.
-    if int(torch.unique(train_feats.labels).numel()) < 2:
-        logger.warning(
-            "Training split contains a single class; using test-set split for "
-            "linear-probe supervision (baseline diagnostic mode)."
-        )
-        n = test_feats.embeddings.shape[0]
-        split = max(1, n // 2)
-        head = train_linear_probe(
-            test_feats.embeddings[:split], test_feats.labels[:split],
-            num_classes=2, epochs=epochs, lr=lr, device=device,
-        )
-        return evaluate_linear_probe(head, test_feats.embeddings[split:], test_feats.labels[split:], device)
-
     num_classes = int(torch.unique(train_feats.labels).numel())
+    if num_classes < 2:
+        raise ValueError(
+            "Training split contains a single class. Use build_dataloaders(), which "
+            "pools and stratifies the data so both classes appear in every split."
+        )
     head = train_linear_probe(
         train_feats.embeddings, train_feats.labels, num_classes=num_classes, epochs=epochs, lr=lr, device=device
     )
-    return evaluate_linear_probe(head, test_feats.embeddings, test_feats.labels, device)
+    metrics = evaluate_linear_probe(head, test_feats.embeddings, test_feats.labels, device)
+    return metrics, train_feats, test_feats
+
+
+ 
+# LoRA fine-tuning (adapters + linear head, end to end)
+ 
+@dataclass
+class FinetuneResult:
+    metrics: ClassificationMetrics      # on the held-out test split
+    best_epoch: int
+    best_val_score: float
+    trainable_params: int               # LoRA adapters + head
+
+
+@torch.no_grad()
+def _predict(
+    backbone: nn.Module, head: nn.Module, loader: DataLoader, device: torch.device
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    backbone.eval()
+    head.eval()
+    ys, probs = [], []
+    for images, labels in loader:
+        feats = FeatureExtractionEngine._pool(backbone(images.to(device)))
+        probs.append(torch.softmax(head(feats), dim=-1).cpu())
+        ys.append(labels)
+    p = torch.cat(probs)
+    return torch.cat(ys).numpy(), p.argmax(dim=-1).numpy(), p[:, 1].numpy()
+
+
+def finetune_lora(
+    backbone: nn.Module,
+    feature_dim: int,
+    train_loader: DataLoader,
+    val_loader: DataLoader,
+    test_loader: DataLoader,
+    train_labels: Sequence[int],
+    device: torch.device,
+    epochs: int = 30,
+    head_lr: float = 1e-3,
+    lora_lr: float = 5e-4,
+    weight_decay: float = 1e-4,
+    patience: int = 5,
+    seed: int = 42,
+) -> FinetuneResult:
+    """
+    Trains only the LoRA adapter weights (parameters named `lora_*`) together
+    with a fresh linear head. All other backbone weights stay frozen. The
+    checkpoint with the best validation AUROC is restored before the single
+    evaluation on the test split.
+    """
+    torch.manual_seed(seed)
+    backbone.to(device)
+
+    lora_params = []
+    for name, param in backbone.named_parameters():
+        param.requires_grad = "lora_" in name
+        if param.requires_grad:
+            lora_params.append(param)
+    if not lora_params:
+        raise ValueError("Backbone has no LoRA parameters; inject LoRA before fine-tuning.")
+
+    head = LinearProbeHead(in_features=feature_dim, num_classes=2).to(device)
+    optimizer = torch.optim.AdamW(
+        [{"params": lora_params, "lr": lora_lr}, {"params": head.parameters(), "lr": head_lr}],
+        weight_decay=weight_decay,
+    )
+    criterion = nn.CrossEntropyLoss(weight=balanced_class_weights(train_labels, 2).to(device))
+    trainable_params = sum(p.numel() for p in lora_params) + sum(p.numel() for p in head.parameters())
+
+    def snapshot() -> Dict[str, Dict[str, torch.Tensor]]:
+        return {
+            "lora": {k: v.detach().cpu().clone() for k, v in backbone.state_dict().items() if "lora_" in k},
+            "head": {k: v.detach().cpu().clone() for k, v in head.state_dict().items()},
+        }
+
+    best_score, best_epoch, best_state, stale = -math.inf, 0, snapshot(), 0
+    for epoch in range(1, epochs + 1):
+        backbone.train()
+        head.train()
+        running, seen = 0.0, 0
+        for images, labels in train_loader:
+            images, labels = images.to(device), labels.to(device)
+            logits = head(FeatureExtractionEngine._pool(backbone(images)))
+            loss = criterion(logits, labels)
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+            running += loss.item() * labels.size(0)
+            seen += labels.size(0)
+
+        y, pred, score = _predict(backbone, head, val_loader, device)
+        val = MetricsWrapper.compute(y, pred, score)
+        val_score = val.auroc if val.auroc is not None else val.balanced_accuracy
+        logger.info(
+            "LoRA epoch %d/%d: train_loss=%.4f val_auroc=%s val_bal_acc=%.4f",
+            epoch, epochs, running / max(seen, 1),
+            f"{val.auroc:.4f}" if val.auroc is not None else "N/A", val.balanced_accuracy,
+        )
+
+        if val_score > best_score + 1e-6:
+            best_score, best_epoch, best_state, stale = val_score, epoch, snapshot(), 0
+        else:
+            stale += 1
+            if stale >= patience:
+                logger.info("Early stopping at epoch %d (best epoch %d).", epoch, best_epoch)
+                break
+
+    backbone.load_state_dict(best_state["lora"], strict=False)
+    head.load_state_dict(best_state["head"])
+    y, pred, score = _predict(backbone, head, test_loader, device)
+    return FinetuneResult(
+        metrics=MetricsWrapper.compute(y, pred, score),
+        best_epoch=best_epoch,
+        best_val_score=best_score,
+        trainable_params=trainable_params,
+    )

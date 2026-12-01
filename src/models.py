@@ -8,9 +8,12 @@ Contains:
       trainable low-rank A/B matrices, scaled by alpha/rank. The original
       linear weights remain frozen; only A, B (and optionally bias) train.
     - inject_lora_into_attention: dynamically walks a transformer module
-      tree (torchvision ViT or torch.hub DINOv2) and replaces the query/value
-      projection layers inside multi-head attention blocks with LoRALinear
-      wrappers, without any external PEFT dependency.
+      tree and wraps the query/value projections of each attention block
+      with low-rank adapters, without any external PEFT dependency.
+      Supported: separate query/value nn.Linear layers and fused qkv
+      nn.Linear layers (DINOv2 / timm ViT). torchvision's packed
+      nn.MultiheadAttention is detected and skipped with a warning, because
+      its forward pass never calls separate projection modules.
     - build_model: factory returning (backbone, feature_dim, model_type) for
       resnet50 / vit_b_16 / dinov2_vits14, with LoRA optionally injected.
 ================================================================================
@@ -92,74 +95,28 @@ def count_lora_parameters(module: nn.Module) -> int:
   
 # LoRA injection into attention Q/V projections
   
-def _split_qkv_and_wrap(
-    attn_module: nn.Module, rank: int, alpha: int, dropout: float
-) -> bool:
-    """
-    Handles the common torchvision MultiheadAttention-style module where
-    q/k/v are packed into a single `in_proj_weight`/`in_proj_bias` (as in
-    nn.MultiheadAttention) by splitting it into separate q/k/v nn.Linear
-    layers, then wrapping the q and v sub-layers with LoRALinear.
-    Returns True if a patch was applied.
-    """
-    if not hasattr(attn_module, "in_proj_weight") or attn_module.in_proj_weight is None:
-        return False
-
-    embed_dim = attn_module.embed_dim
-    in_proj_weight = attn_module.in_proj_weight.data
-    in_proj_bias = (
-        attn_module.in_proj_bias.data if attn_module.in_proj_bias is not None else None
-    )
-
-    q_w, k_w, v_w = in_proj_weight.split(embed_dim, dim=0)
-    if in_proj_bias is not None:
-        q_b, k_b, v_b = in_proj_bias.split(embed_dim, dim=0)
-    else:
-        q_b = k_b = v_b = None
-
-    def make_linear(w: torch.Tensor, b: Optional[torch.Tensor]) -> nn.Linear:
-        lin = nn.Linear(embed_dim, embed_dim, bias=b is not None)
-        lin.weight.data.copy_(w)
-        if b is not None:
-            lin.bias.data.copy_(b)
-        return lin
-
-    q_proj = make_linear(q_w, q_b)
-    k_proj = make_linear(k_w, k_b)
-    v_proj = make_linear(v_w, v_b)
-
-    attn_module.q_proj = LoRALinear(q_proj, rank=rank, alpha=alpha, dropout=dropout)
-    attn_module.k_proj = k_proj
-    for p in attn_module.k_proj.parameters():
-        p.requires_grad = False
-    attn_module.v_proj = LoRALinear(v_proj, rank=rank, alpha=alpha, dropout=dropout)
-
-    # Disable the packed projection path; downstream custom forward (if any)
-    # should reference q_proj/k_proj/v_proj. We keep in_proj frozen as a
-    # fallback reference but zero its grad requirement.
-    attn_module.in_proj_weight.requires_grad = False
-    if attn_module.in_proj_bias is not None:
-        attn_module.in_proj_bias.requires_grad = False
-    return True
-
-
 def inject_lora_into_attention(
     model: nn.Module,
     rank: int = 8,
     alpha: int = 16,
     dropout: float = 0.05,
-    target_modules: Tuple[str, ...] = ("query", "value", "qkv", "in_proj"),
+    target_modules: Tuple[str, ...] = ("query", "value", "qkv"),
 ) -> int:
     """
     Walks the module tree and patches attention projections with LoRALinear.
-    Supports three common attention implementations:
-      1. Separate `query`/`key`/`value` nn.Linear attributes (custom impls).
+    Supported attention implementations:
+      1. Separate `query` / `value` nn.Linear attributes (custom impls).
       2. A fused `qkv` nn.Linear (timm/DINOv2-style ViT blocks).
-      3. `nn.MultiheadAttention` with packed `in_proj_weight` (torchvision ViT).
+
+    `nn.MultiheadAttention` (torchvision ViT) packs Q/K/V into
+    `in_proj_weight` and calls it directly inside F.multi_head_attention_forward,
+    so wrapping separate modules would have no effect. Those blocks are
+    skipped with a warning and the model is reported as frozen.
 
     Returns the number of attention blocks patched.
     """
     patched_count = 0
+    skipped_mha = 0
 
     for name, module in model.named_modules():
         # Case 1: explicit query / value nn.Linear attributes.
@@ -180,11 +137,14 @@ def inject_lora_into_attention(
             patched_count += 1
             continue
 
-        # Case 3: torchvision nn.MultiheadAttention packed in_proj.
-        if isinstance(module, nn.MultiheadAttention) and "in_proj" in target_modules:
-            if _split_qkv_and_wrap(module, rank, alpha, dropout):
-                patched_count += 1
+        if isinstance(module, nn.MultiheadAttention):
+            skipped_mha += 1
 
+    if skipped_mha:
+        logger.warning(
+            "Skipped LoRA for %d nn.MultiheadAttention blocks (packed in_proj is not "
+            "supported); these layers stay frozen.", skipped_mha,
+        )
     logger.info("LoRA injected into %d attention blocks (rank=%d, alpha=%d)", patched_count, rank, alpha)
     return patched_count
 
@@ -281,7 +241,7 @@ def build_model(
             alpha=adaptation_cfg["lora_alpha"],
             dropout=adaptation_cfg.get("lora_dropout", 0.05),
             target_modules=tuple(adaptation_cfg.get("target_modules", ["query", "value"]))
-            + ("qkv", "in_proj"),
+            + ("qkv",),
         )
 
     return backbone, feature_dim, model_type

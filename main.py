@@ -3,21 +3,24 @@ main.py
 ================================================================================
 System orchestration pipeline for the Industrial Defect Detection Benchmark.
 
-Parses config/baseline_config.yaml, builds dataloaders (real MVTec-AD or the
-automatic synthetic fallback), iterates across model types and adaptation
-configurations, runs baseline evaluation + few-shot + layer-selection
-ablations, profiles latency/VRAM/parameter footprint, and prints a final
-Markdown leaderboard comparing Accuracy, F1, AUROC, Latency, VRAM, and Model
-Size.
+Parses config/baseline_config.yaml, builds seeded stratified train / val /
+test splits (real MVTec-AD or the automatic synthetic fallback), and for each
+backbone:
+  1. trains a linear probe on frozen features (the "frozen" row),
+  2. runs few-shot and layer-selection ablations on those frozen features,
+  3. for transformers with LoRA adapters, fine-tunes the adapters and a head
+     end to end with early stopping on validation AUROC (the "LoRA" row),
+  4. profiles latency, VRAM and parameter footprint.
+Prints and saves a Markdown leaderboard. Test-split images are used only for
+the final metrics.
 
 Usage:
-    python -m src.main --config config/baseline_config.yaml
+    python main.py --config config/baseline_config.yaml [--models dinov2_vits14 resnet50]
 ================================================================================
 """
 from __future__ import annotations
 
 import argparse
-import copy
 import logging
 import os
 import sys
@@ -34,7 +37,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.data_loader import build_dataloaders
 from src.engine import (
     DualLayerFeatureExtractionEngine,
-    FeatureExtractionEngine,
+    finetune_lora,
     run_baseline,
     run_few_shot_ablation,
     run_layer_selection_ablation,
@@ -100,7 +103,7 @@ class LeaderboardRow:
     model_name: str
     adaptation: str
     accuracy: float
-    f1_micro: float
+    balanced_accuracy: float
     f1_macro: float
     auroc: Optional[float]
     latency_bs1_ms: float
@@ -113,8 +116,8 @@ class LeaderboardRow:
 
 def format_markdown_leaderboard(rows: List[LeaderboardRow]) -> str:
     header = (
-        "| Model | Adaptation | Accuracy | F1 (micro) | F1 (macro) | AUROC | "
-        "Latency@1 (ms) | Latency@16 (ms) | Peak VRAM (MB) | Size (MB) | "
+        "| Model | Adaptation | Accuracy | Balanced Acc. | F1 (macro) | AUROC | "
+        "Latency@1 (ms/img) | Latency@16 (ms/img) | Peak VRAM (MB) | Size (MB) | "
         "Trainable / Total Params |\n"
         "|---|---|---|---|---|---|---|---|---|---|---|\n"
     )
@@ -123,11 +126,66 @@ def format_markdown_leaderboard(rows: List[LeaderboardRow]) -> str:
         auroc_str = f"{r.auroc:.4f}" if r.auroc is not None else "N/A"
         vram_str = f"{r.peak_vram_mb:.1f}" if r.peak_vram_mb is not None else "N/A (CPU)"
         lines.append(
-            f"| {r.model_name} | {r.adaptation} | {r.accuracy:.4f} | {r.f1_micro:.4f} | "
+            f"| {r.model_name} | {r.adaptation} | {r.accuracy:.4f} | {r.balanced_accuracy:.4f} | "
             f"{r.f1_macro:.4f} | {auroc_str} | {r.latency_bs1_ms:.3f} | {r.latency_bs16_ms:.3f} | "
             f"{vram_str} | {r.model_size_mb:.2f} | {r.trainable_params:,} / {r.total_params:,} |"
         )
     return header + "\n".join(lines)
+
+
+def make_row(model_name, adaptation, metrics, latency, hw_profile, trainable, total) -> LeaderboardRow:
+    return LeaderboardRow(
+        model_name=model_name,
+        adaptation=adaptation,
+        accuracy=metrics.accuracy,
+        balanced_accuracy=metrics.balanced_accuracy,
+        f1_macro=metrics.f1_macro,
+        auroc=metrics.auroc,
+        latency_bs1_ms=latency[1].ms_per_image if 1 in latency else float("nan"),
+        latency_bs16_ms=latency[16].ms_per_image if 16 in latency else float("nan"),
+        peak_vram_mb=hw_profile.peak_vram_mb,
+        model_size_mb=total * 4 / (1024 ** 2),
+        trainable_params=trainable,
+        total_params=total,
+    )
+
+
+def generate_heatmap(model_name, backbone, splits, train_feats, image_size, output_dir, device, logger) -> None:
+    """Patch-level anomaly heatmap for the first anomalous test image (transformers only)."""
+    hooks = TRANSFORMER_LAYER_HOOKS.get(model_name)
+    if not hooks:
+        logger.warning("No transformer layer hooks defined for model variant: %s", model_name)
+        return
+    raw_dataset = splits.test_loader.dataset
+    anom_idx = next((i for i in range(len(raw_dataset)) if raw_dataset[i][1] > 0), 0)
+    img_tensor, _ = raw_dataset[anom_idx]
+
+    hook_extractor = PatchFeatureExtractor(backbone, hooks["final"])
+    with torch.no_grad():
+        _ = backbone(img_tensor.unsqueeze(0).to(device))
+    features_raw = hook_extractor.get_features()
+    hook_extractor.remove()
+    if features_raw is None:
+        logger.warning("Hook returned empty features for heatmap generation.")
+        return
+
+    if features_raw.dim() == 3:  # drop CLS token
+        features_raw = features_raw[:, 1:, :]
+    B, N, D = features_raw.shape
+    grid_side = int(N ** 0.5)
+    spatial_patches = features_raw.reshape(B, grid_side, grid_side, D).permute(0, 3, 1, 2).squeeze(0)
+
+    # Memory bank of NORMAL images from the train split only (never test images).
+    normal_vectors = train_feats.embeddings[train_feats.labels == 0]
+    heatmap_viz = AnomalyHeatmapVisualizer()
+    heatmap_viz.feature_bank = torch.nn.functional.normalize(normal_vectors, dim=-1).to(device)
+    heatmap_map = heatmap_viz.compute_heatmap(spatial_patches.to(device), output_size=(image_size, image_size))
+
+    rgb = img_tensor.permute(1, 2, 0).cpu().numpy()
+    rgb = ((rgb - rgb.min()) / (rgb.max() - rgb.min() + 1e-8) * 255).astype(np.uint8)
+    heatmap_viz.overlay_heatmap(
+        rgb, heatmap_map, alpha=0.4, save_path=os.path.join(output_dir, f"{model_name}_defect_heatmap.png")
+    )
 
 
 # Per-model benchmark run
@@ -136,12 +194,14 @@ def benchmark_model(
     cfg: Dict,
     device: torch.device,
     logger: logging.Logger,
-) -> LeaderboardRow:
+) -> List[LeaderboardRow]:
     model_cfg = cfg["models"][model_name]
     adaptation_cfg = cfg["adaptation"]
     profiling_cfg = cfg["profiling"]
     training_cfg = cfg["training"]
     image_size = cfg["data"]["image_size"]
+    output_dir = cfg["experiment"]["output_dir"]
+    input_shape = (3, image_size, image_size)
 
     logger.info("=" * 88)
     logger.info("Benchmarking model: %s", model_name)
@@ -151,117 +211,53 @@ def benchmark_model(
     backbone = backbone.to(device)
 
     lora_params = count_lora_parameters(backbone) if model_type == "transformer" else 0
-    adaptation_label = f"LoRA(r={adaptation_cfg['lora_rank']},a={adaptation_cfg['lora_alpha']})" if lora_params > 0 else "frozen"
+    base_params = sum(p.numel() for n, p in backbone.named_parameters() if "lora_" not in n)
+    head_params = feature_dim * 2 + 2
 
-    # ---- Dataloaders (batch size swapped per profiling pass; base loaders use bs=16) ----
-    data_cfg = copy.deepcopy(cfg)
-    data_cfg["data"]["_batch_size"] = 16
-    train_loader, test_loader, used_synthetic = build_dataloaders(data_cfg)
-    if used_synthetic:
+    splits = build_dataloaders(cfg)
+    if splits.used_synthetic:
         logger.info("Using SyntheticIndustrialDataset fallback for '%s' benchmark.", model_name)
 
-    # ---- Baseline linear-probe evaluation ----
-    baseline_metrics = run_baseline(
-        backbone, model_type, train_loader, test_loader, device,
+    # ---- 1. Frozen-backbone linear probe ----
+    # LoRA B matrices are zero-initialised, so before fine-tuning the adapted
+    # backbone computes exactly the frozen backbone's features.
+    frozen_metrics, train_feats, test_feats = run_baseline(
+        backbone, model_type, splits.train_loader, splits.test_loader, device,
         epochs=training_cfg["linear_probe_epochs"], lr=training_cfg["learning_rate"],
     )
+    logger.info(
+        "Frozen probe: acc=%.4f bal_acc=%.4f auroc=%s", frozen_metrics.accuracy,
+        frozen_metrics.balanced_accuracy,
+        f"{frozen_metrics.auroc:.4f}" if frozen_metrics.auroc is not None else "N/A",
+    )
 
-    # ---- Extract Base Structural Reference Features (For Visuals & Ablations) ----
-    extractor = FeatureExtractionEngine(backbone, device, model_type)
-    train_feats = extractor.extract(train_loader)
-    test_feats = extractor.extract(test_loader)
-
-    # ---- Diagnostic Visualization Plot Generation ----
-    output_dir = cfg["experiment"]["output_dir"]
-    
-    # 1. Generate Latent Space Projection Plot (PCA/t-SNE)
-    if cfg["evaluation"]["visualize"]["embedding_projection"]:
-        proj_method = cfg["evaluation"]["visualize"]["embedding_projection"]
-        logger.info("Generating 2D %s latent space visualization...", proj_method.upper())
-        
+    # ---- Visualisations (frozen features) ----
+    proj_method = cfg["evaluation"]["visualize"].get("embedding_projection")
+    if proj_method:
         projector = EmbeddingProjector(method=proj_method, random_state=cfg["experiment"]["seed"])
-        
-        test_embeddings_np = test_feats.embeddings.numpy()
-        test_labels_np = test_feats.labels.numpy()
-        
-        plot_save_path = os.path.join(output_dir, f"{model_name}_latent_projection.png")
         projector.plot(
-            embeddings=test_embeddings_np,
-            labels=test_labels_np,
-            title=f"{model_name} Latent Embedding Space",
-            save_path=plot_save_path
+            embeddings=test_feats.embeddings.numpy(),
+            labels=test_feats.labels.numpy(),
+            title=f"{model_name} Latent Embedding Space (frozen)",
+            save_path=os.path.join(output_dir, f"{model_name}_latent_projection.png"),
         )
-
-    # 2. Generate Spatial Anomaly Localization Heatmap (For Transformers)
-    if cfg["evaluation"]["visualize"]["heatmap"] and model_type == "transformer":
-        logger.info("Generating spatial anomaly localization map for %s...", model_name)
+    if cfg["evaluation"]["visualize"].get("heatmap") and model_type == "transformer":
         try:
-            heatmap_viz = AnomalyHeatmapVisualizer()
-            raw_dataset = test_loader.dataset
-            
-            # Find the first anomalous test image to visually overlay
-            anom_idx = 0
-            for idx in range(len(raw_dataset)):
-                _, label = raw_dataset[idx]
-                if label > 0:  # Any defect class
-                    anom_idx = idx
-                    break
-            
-            img_tensor, _ = raw_dataset[anom_idx]
-            x_in = img_tensor.unsqueeze(0).to(device)
-            
-            # Leverage our registered hooks to cleanly capture patch activations
-            hooks = TRANSFORMER_LAYER_HOOKS.get(model_name)
-            if hooks:
-                hook_extractor = PatchFeatureExtractor(backbone, hooks["final"])
-                with torch.no_grad():
-                    _ = backbone(x_in)
-                
-                features_raw = hook_extractor.get_features()
-                hook_extractor.remove()
-                
-                if features_raw is not None:
-                    # Drop CLS token if present in transformer dimensions [B, N, D]
-                    if features_raw.dim() == 3:
-                        features_raw = features_raw[:, 1:, :]
-                    
-                    B, N, D = features_raw.shape
-                    grid_side = int(N ** 0.5)
-                    spatial_patches = features_raw.reshape(B, grid_side, grid_side, D).permute(0, 3, 1, 2).squeeze(0)
-                    
-                    # Align nominal context features to calculate anomaly vector bounds
-                    normal_indices = torch.nonzero(test_feats.labels == 0).squeeze(-1)
-                    nominal_vectors = test_feats.embeddings[normal_indices]
-                    
-                    heatmap_viz.feature_bank = torch.nn.functional.normalize(nominal_vectors, dim=-1).to(device)
-                    heatmap_map = heatmap_viz.compute_heatmap(spatial_patches.to(device), output_size=(image_size, image_size))
-                    
-                    # Reconstruct original image format for visualization
-                    mock_rgb = img_tensor.permute(1, 2, 0).cpu().numpy()
-                    mock_rgb = (mock_rgb - mock_rgb.min()) / (mock_rgb.max() - mock_rgb.min() + 1e-8)
-                    mock_rgb = (mock_rgb * 255).astype(np.uint8)
-                    
-                    heatmap_save_path = os.path.join(output_dir, f"{model_name}_defect_heatmap.png")
-                    heatmap_viz.overlay_heatmap(mock_rgb, heatmap_map, alpha=0.4, save_path=heatmap_save_path)
-                else:
-                    logger.warning("Hook returned empty features for heatmap generation.")
-            else:
-                logger.warning("No transformer layer hooks defined for model variant: %s", model_name)
-        except Exception as e:
+            generate_heatmap(model_name, backbone, splits, train_feats, image_size, output_dir, device, logger)
+        except Exception:
             logger.exception("Spatial heatmap visualization failed for %s", model_name)
 
-    # ---- Few-shot ablation ----
-    if int(torch.unique(train_feats.labels).numel()) >= 2:
-        few_shot_results = run_few_shot_ablation(
-            train_feats, test_feats, training_cfg["few_shot_shots"], device,
-            epochs=training_cfg["linear_probe_epochs"], lr=training_cfg["learning_rate"],
-        )
-        for shots, m in few_shot_results.items():
-            logger.info("  [few-shot N=%d] acc=%.4f f1_macro=%.4f", shots, m.accuracy, m.f1_macro)
-    else:
-        logger.info("  Skipping few-shot ablation: training split is single-class.")
+    # ---- 2. Few-shot ablation (frozen features, N labelled images per class) ----
+    few_shot_results = run_few_shot_ablation(
+        train_feats, test_feats, training_cfg["few_shot_shots"], device,
+        epochs=training_cfg["linear_probe_epochs"], lr=training_cfg["learning_rate"],
+        seed=cfg["experiment"]["seed"],
+    )
+    for shots, m in few_shot_results.items():
+        logger.info("  [few-shot N=%d] bal_acc=%.4f f1_macro=%.4f auroc=%s", shots, m.balanced_accuracy,
+                    m.f1_macro, f"{m.auroc:.4f}" if m.auroc is not None else "N/A")
 
-    # ---- Layer-selection ablation (transformers only) ----
+    # ---- Layer-selection ablation (transformers only, frozen) ----
     if model_type == "transformer" and model_name in TRANSFORMER_LAYER_HOOKS:
         hooks = TRANSFORMER_LAYER_HOOKS[model_name]
         try:
@@ -269,41 +265,54 @@ def benchmark_model(
                 backbone, device, hooks["penultimate"], hooks["final"]
             )
             layer_results = run_layer_selection_ablation(
-                dual_engine, train_loader, test_loader, device,
+                dual_engine, splits.train_loader, splits.test_loader, device,
                 epochs=training_cfg["linear_probe_epochs"], lr=training_cfg["learning_rate"],
             )
             dual_engine.close()
             for mode, m in layer_results.items():
-                logger.info("  [layer-select %s] acc=%.4f f1_macro=%.4f", mode, m.accuracy, m.f1_macro)
+                logger.info("  [layer-select %s] bal_acc=%.4f f1_macro=%.4f", mode, m.balanced_accuracy, m.f1_macro)
         except Exception as exc:
             logger.warning("  Layer-selection ablation skipped for %s: %s", model_name, exc)
 
-    # ---- Latency profiling ----
+    # ---- Profiling helpers ----
     latency_profiler = LatencyProfiler(
         device, warmup_iters=profiling_cfg["warmup_iters"], measured_iters=profiling_cfg["measured_iters"]
     )
-    latency_results = latency_profiler.profile(
-        backbone, input_shape=(3, image_size, image_size), batch_sizes=profiling_cfg["batch_sizes"]
-    )
-
-    # ---- Hardware / parameter profiling ----
     hw_profiler = HardwareProfiler(device)
-    hw_profile = hw_profiler.profile(backbone, input_shape=(3, image_size, image_size), batch_size=16)
 
-    return LeaderboardRow(
-        model_name=model_name,
-        adaptation=adaptation_label,
-        accuracy=baseline_metrics.accuracy,
-        f1_micro=baseline_metrics.f1_micro,
-        f1_macro=baseline_metrics.f1_macro,
-        auroc=baseline_metrics.auroc,
-        latency_bs1_ms=latency_results[1].ms_per_image if 1 in latency_results else float("nan"),
-        latency_bs16_ms=latency_results[16].ms_per_image if 16 in latency_results else float("nan"),
-        peak_vram_mb=hw_profile.peak_vram_mb,
-        model_size_mb=hw_profile.model_size_mb,
-        trainable_params=hw_profile.trainable_params,
-        total_params=hw_profile.total_params,
-    )
+    frozen_latency = latency_profiler.profile(backbone, input_shape, profiling_cfg["batch_sizes"])
+    frozen_hw = hw_profiler.profile(backbone, input_shape, batch_size=16)
+    rows = [
+        make_row(model_name, "frozen + linear probe", frozen_metrics, frozen_latency, frozen_hw,
+                 trainable=head_params, total=base_params + head_params)
+    ]
+
+    # ---- 3. LoRA fine-tuning (transformers with injected adapters) ----
+    if lora_params > 0:
+        result = finetune_lora(
+            backbone, feature_dim,
+            splits.train_loader, splits.val_loader, splits.test_loader, splits.train_labels, device,
+            epochs=training_cfg["epochs"],
+            head_lr=training_cfg["learning_rate"],
+            lora_lr=training_cfg["lora_learning_rate"],
+            weight_decay=training_cfg["weight_decay"],
+            patience=training_cfg["early_stopping_patience"],
+            seed=cfg["experiment"]["seed"],
+        )
+        logger.info(
+            "LoRA fine-tune: best epoch %d (val AUROC %.4f) -> test acc=%.4f bal_acc=%.4f auroc=%s",
+            result.best_epoch, result.best_val_score, result.metrics.accuracy, result.metrics.balanced_accuracy,
+            f"{result.metrics.auroc:.4f}" if result.metrics.auroc is not None else "N/A",
+        )
+        lora_latency = latency_profiler.profile(backbone, input_shape, profiling_cfg["batch_sizes"])
+        lora_hw = hw_profiler.profile(backbone, input_shape, batch_size=16)
+        label = f"LoRA r={adaptation_cfg['lora_rank']}, a={adaptation_cfg['lora_alpha']} (fine-tuned)"
+        rows.append(
+            make_row(model_name, label, result.metrics, lora_latency, lora_hw,
+                     trainable=result.trainable_params, total=base_params + lora_params + head_params)
+        )
+
+    return rows
 
 
 # Entry point
@@ -328,8 +337,7 @@ def main() -> None:
 
     for model_name in model_names:
         try:
-            row = benchmark_model(model_name, cfg, device, logger)
-            rows.append(row)
+            rows.extend(benchmark_model(model_name, cfg, device, logger))
         except Exception as exc:
             logger.exception("Benchmark failed for model '%s': %s", model_name, exc)
 
